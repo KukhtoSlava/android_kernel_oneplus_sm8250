@@ -28,6 +28,8 @@ bool oplus_skip_pcc = false;
 bool apollo_backlight_enable = false;
 struct drm_msm_pcc oplus_save_pcc;
 int oplus_dimlayer_hbm = 0;
+/* Halium: HBM vote of the UDFPS enroll session, see halium_udfps_session() */
+int halium_session_hbm;
 int oplus_dimlayer_hbm_saved = 0;
 int oplus_dimlayer_aod = 0;
 int oplus_aod_dim_alpha = CUST_A_NO;
@@ -245,7 +247,7 @@ static int brightness_to_alpha(int brightness)
 		}
 	}
 
-	if (oplus_dimlayer_hbm)
+	if (oplus_dimlayer_hbm || halium_session_hbm)
 		alpha = bl_to_alpha(brightness);
 	else if (oplus_dimlayer_aod)
 		alpha = bl_to_alpha_aod(brightness);
@@ -754,6 +756,49 @@ int sde_crtc_config_fingerprint_dim_layer(struct drm_crtc_state *crtc_state, int
 	return 0;
 }
 
+/*
+ * Halium: UDFPS sensor of the OnePlus 8 (config_udfps_sensor_props of the
+ * LineageOS instantnoodle overlay: x 546, y 1909, radius 118) in panel pixels,
+ * filled with the Lineage UDFPS color #ffffe6 (config_udfpsColor).
+ */
+#define HALIUM_FP_X	546
+#define HALIUM_FP_Y	1909
+#define HALIUM_FP_R	118
+
+int halium_config_fp_spot(struct drm_crtc_state *crtc_state, int stage)
+{
+	struct sde_crtc_state *cstate = to_sde_crtc_state(crtc_state);
+	struct drm_display_mode *mode = &crtc_state->adjusted_mode;
+	struct sde_hw_dim_layer *spot;
+	struct sde_kms *kms = _sde_crtc_get_kms_(crtc_state->crtc);
+
+	if (!kms || !kms->catalog || !cstate->fingerprint_dim_layer)
+		return -EINVAL;
+	if (cstate->num_dim_layers + 1 >= SDE_MAX_DIM_LAYERS)
+		return -EINVAL;
+	if ((stage + SDE_STAGE_0) >= kms->catalog->mixer[0].sblk->maxblendstages)
+		return -EINVAL;
+	if (HALIUM_FP_X + HALIUM_FP_R > mode->hdisplay ||
+	    HALIUM_FP_Y + HALIUM_FP_R > mode->vdisplay)
+		return -EINVAL;
+
+	spot = &cstate->dim_layer[cstate->num_dim_layers + 1];
+	spot->flags = SDE_DRM_DIM_LAYER_INCLUSIVE;
+	spot->stage = stage + SDE_STAGE_0;
+	spot->rect.x = HALIUM_FP_X - HALIUM_FP_R;
+	spot->rect.y = HALIUM_FP_Y - HALIUM_FP_R;
+	spot->rect.w = 2 * HALIUM_FP_R;
+	spot->rect.h = 2 * HALIUM_FP_R;
+	/*
+	 * green, blue, red (10 bit: the mixer takes value << 2 into 12 bit),
+	 * alpha (8 bit). #ffffe6 -> G 0x3ff, B 0x39b, R 0x3ff.
+	 */
+	spot->color_fill = (struct sde_mdss_color) {0x3ff, 0x39b, 0x3ff, 0xff};
+	cstate->halium_fp_spot = spot;
+
+	return 0;
+}
+
 bool is_skip_pcc(struct drm_crtc *crtc)
 {
 	if (sde_crtc_get_fingerprint_pressed(crtc->state))
@@ -942,6 +987,81 @@ void oplus_dimlayer_vblank(struct drm_crtc *crtc) {
 	}
 }
 
+/*
+ * Halium: biometryd enrolls without preEnroll/postEnroll, so the fingerprint
+ * HAL wrapper turns on HBM only for authenticate. The touch panel driver
+ * calls this when the Goodix HAL switches its fingerprint mode (enroll and
+ * authenticate start/stop). This is a separate HBM vote next to the
+ * wrapper's (oplus_dimlayer_hbm). The Goodix HAL leaves the fingerprint
+ * mode on after a finished enrollment, so the vote expires after
+ * HALIUM_UDFPS_TIMEOUT without finger activity. HBM is switched here, not
+ * on touch: switching it under the finger makes the panel report a false
+ * finger up.
+ */
+#define HALIUM_UDFPS_TIMEOUT	(20 * HZ)
+
+static void halium_udfps_commit(void)
+{
+	struct dsi_display *display = get_main_display();
+	struct drm_device *drm_dev;
+	struct drm_connector *conn;
+	struct drm_atomic_state *state;
+	struct drm_crtc_state *crtc_state;
+
+	if (!display || !display->drm_dev || !display->drm_conn ||
+	    !display->drm_conn->state || !display->drm_conn->state->crtc)
+		return;
+	drm_dev = display->drm_dev;
+	conn = display->drm_conn;
+
+	if (get_oplus_display_power_status() == OPLUS_DISPLAY_POWER_ON)
+		oplus_dimlayer_vblank(conn->state->crtc);
+
+	drm_modeset_lock_all(drm_dev);
+	state = drm_atomic_state_alloc(drm_dev);
+	if (state) {
+		state->acquire_ctx = drm_dev->mode_config.acquire_ctx;
+		crtc_state = drm_atomic_get_crtc_state(state, conn->state->crtc);
+		if (!IS_ERR(crtc_state))
+			drm_atomic_commit(state);
+		drm_atomic_state_put(state);
+	}
+	drm_modeset_unlock_all(drm_dev);
+}
+
+static void halium_udfps_set(bool on)
+{
+	if (READ_ONCE(halium_session_hbm) == on)
+		return;
+	WRITE_ONCE(halium_session_hbm, on);
+	pr_info("halium udfps: session hbm %s\n", on ? "on" : "off");
+	halium_udfps_commit();
+}
+
+static void halium_udfps_expire(struct work_struct *work)
+{
+	halium_udfps_set(false);
+}
+static DECLARE_DELAYED_WORK(halium_udfps_expire_work, halium_udfps_expire);
+
+void halium_udfps_session(bool on)
+{
+	if (on)
+		mod_delayed_work(system_wq, &halium_udfps_expire_work, HALIUM_UDFPS_TIMEOUT);
+	else
+		cancel_delayed_work(&halium_udfps_expire_work);
+	halium_udfps_set(on);
+}
+EXPORT_SYMBOL(halium_udfps_session);
+
+/* Finger on the sensor: keep a running enroll session alive. */
+void halium_udfps_activity(void)
+{
+	if (READ_ONCE(halium_session_hbm))
+		mod_delayed_work(system_wq, &halium_udfps_expire_work, HALIUM_UDFPS_TIMEOUT);
+}
+EXPORT_SYMBOL(halium_udfps_activity);
+
 int oplus_display_panel_notify_fp_press(void *data)
 {
 	struct dsi_display *display = get_main_display();
@@ -1077,10 +1197,12 @@ int oplus_display_panel_notify_fp_press(void *data)
 	}
 #endif /* OPLUS_FEATURE_AOD_RAMLESS */
 
-	if (onscreenfp_status) {
-		err = drm_atomic_commit(state);
-		drm_atomic_state_put(state);
-	}
+	/*
+	 * Halium: also commit on release, nothing else redraws a static
+	 * screen to drop HBM and the sensor spot (and the state leaked).
+	 */
+	err = drm_atomic_commit(state);
+	drm_atomic_state_put(state);
 
 #ifdef OPLUS_FEATURE_AOD_RAMLESS
 	if (display->panel->oplus_priv.is_aod_ramless && mode_changed) {

@@ -48,6 +48,8 @@ bool sde_crtc_get_fingerprint_pressed(struct drm_crtc_state *crtc_state);
 
 int sde_crtc_set_onscreenfinger_defer_sync(struct drm_crtc_state *crtc_state, bool defer_sync);
 
+int halium_config_fp_spot(struct drm_crtc_state *crtc_state, int stage);
+
 int sde_crtc_config_fingerprint_dim_layer(struct drm_crtc_state *crtc_state, int stage);
 
 bool is_skip_pcc(struct drm_crtc *crtc);

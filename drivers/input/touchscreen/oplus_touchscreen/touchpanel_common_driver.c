@@ -5689,6 +5689,9 @@ static const struct file_operations tp_fd_enable_fops = {
 	.owner = THIS_MODULE,
 };
 
+/* Halium: HBM for the UDFPS session, see oplus_onscreenfingerprint.c */
+extern void halium_udfps_session(bool on);
+
 // write function of /proc/touchpanel/fp_enable
 static ssize_t proc_fp_enable_write(struct file *file, const char __user *buffer, size_t count, loff_t *ppos)
 {
@@ -5713,6 +5716,11 @@ static ssize_t proc_fp_enable_write(struct file *file, const char __user *buffer
 	}
 
 	TPD_DETAIL("%s value: %d, fp_enable :%d\n", __func__, value, ts->fp_enable);
+	/*
+	 * Halium: every enroll/authenticate start or stop of the Goodix HAL,
+	 * also when the mode is already on (it stays on after an enrollment).
+	 */
+	halium_udfps_session(!!value);
 	if (value == ts->fp_enable) {
 		return count;
 	}

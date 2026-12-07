@@ -1531,6 +1531,9 @@ static void _sde_crtc_blend_setup_mixer(struct drm_crtc *crtc,
 			if (is_dim_valid) {
 				_sde_crtc_setup_dim_layer_cfg(crtc, sde_crtc,
 						mixer, cstate->fingerprint_dim_layer);
+				if (cstate->halium_fp_spot)
+					_sde_crtc_setup_dim_layer_cfg(crtc, sde_crtc,
+							mixer, cstate->halium_fp_spot);
 			}
 	}
 
@@ -4722,6 +4725,7 @@ static int _sde_crtc_check_secure_state(struct drm_crtc *crtc,
 #ifdef OPLUS_BUG_STABILITY
 extern int lcd_closebl_flag_fp;
 extern int oplus_dimlayer_hbm;
+extern int halium_session_hbm;
 extern int oplus_dimlayer_aod;
 extern int oplus_dimlayer_bl_alpha_value;
 extern int oplus_dimlayer_bl_enable;
@@ -4739,7 +4743,7 @@ static int sde_crtc_onscreenfinger_atomic_check(struct sde_crtc_state *cstate,
 	int zpos = INT_MAX;
 	int mode;
 	int fp_mode = oplus_onscreenfp_status;
-	int dimlayer_hbm = oplus_dimlayer_hbm;
+	int dimlayer_hbm = oplus_dimlayer_hbm || READ_ONCE(halium_session_hbm);
 	int dimlayer_aod = oplus_dimlayer_aod;
 	int dimlayer_bl = 0;
 	int i;
@@ -4793,6 +4797,7 @@ static int sde_crtc_onscreenfinger_atomic_check(struct sde_crtc_state *cstate,
 	cstate->fingerprint_dim_layer = NULL;
 	cstate->fingerprint_mode = false;
 	cstate->fingerprint_pressed = false;
+	cstate->halium_fp_spot = NULL;
 
 	/* initalize dim layer */
 	if (dimlayer_hbm || dimlayer_bl) {
@@ -4873,6 +4878,15 @@ static int sde_crtc_onscreenfinger_atomic_check(struct sde_crtc_state *cstate,
 #else
 		if (fppressed_index >= 0)
 #endif /* OPLUS_FEATURE_AOD_RAMLESS */
+			cstate->fingerprint_pressed = true;
+		/*
+		 * Halium: no compositor draws the pressed icon layer. While the
+		 * finger is down (notify_fppress) and HBM is on, draw a solid spot
+		 * over the sensor above the dim layer and report "pressed" so the
+		 * fingerprint HAL gets its UI ready event.
+		 */
+		else if (fp_mode && cstate->fingerprint_mode &&
+			 !halium_config_fp_spot(&cstate->base, zpos + 1))
 			cstate->fingerprint_pressed = true;
 		else
 			cstate->fingerprint_pressed = false;

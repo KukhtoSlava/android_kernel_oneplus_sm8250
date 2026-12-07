@@ -359,6 +359,44 @@ static void gf_auto_send_touchup(void)
     gf_opticalfp_irq_handler(&tp_info);
 }
 
+/*
+ * Halium: on Android SystemUI draws the UDFPS icon on touch and calls the
+ * fingerprint HAL's onFingerDown, which sets fp_press. Nothing does that
+ * here, so follow the touch panel: finger down in the sensor area -> fp_press
+ * (the display draws the sensor spot and sends UI ready), up -> release.
+ *
+ * The Goodix HAL keeps the panel's fingerprint mode on after an enrollment
+ * has finished, so a touch alone does not mean anyone waits for a finger.
+ * A waiting HAL answers TP_TOUCHDOWN within a few ms by enabling the SPI
+ * clock; only then is the spot drawn. If it stays silent, the HAL is idle:
+ * no spot, and the enroll HBM session is ended.
+ */
+#define HALIUM_HAL_WAIT_MS 150
+extern int oplus_display_panel_notify_fp_press(void *data);
+extern void halium_udfps_activity(void);
+extern void halium_udfps_session(bool on);
+static int halium_udfps_down;      /* finger in the sensor area */
+static int halium_udfps_hal_wait;  /* down, HAL has not reacted yet */
+
+static void halium_udfps_work_fn(struct work_struct *work)
+{
+    uint32_t v = READ_ONCE(halium_udfps_down) && !READ_ONCE(halium_udfps_hal_wait);
+
+    if (v)
+        halium_udfps_activity();
+    oplus_display_panel_notify_fp_press(&v);
+}
+static DECLARE_WORK(halium_udfps_work, halium_udfps_work_fn);
+
+static void halium_udfps_idle_fn(struct work_struct *work)
+{
+    if (xchg(&halium_udfps_hal_wait, 0)) {
+        pr_info("%s: HAL idle, no UDFPS spot\n", __func__);
+        halium_udfps_session(false);
+    }
+}
+static DECLARE_DELAYED_WORK(halium_udfps_idle_work, halium_udfps_idle_fn);
+
 static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
     struct gf_dev *gf_dev = &gf;
@@ -435,6 +473,11 @@ static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
             gf_kernel_key_input(gf_dev, &gf_key);
             break;
         case GF_IOC_ENABLE_SPI_CLK:
+            /* Halium: the HAL reacts to a touch, draw the UDFPS spot */
+            if (xchg(&halium_udfps_hal_wait, 0)) {
+                cancel_delayed_work(&halium_udfps_idle_work);
+                schedule_work(&halium_udfps_work);
+            }
             pr_debug("%s GF_IOC_ENABLE_SPI_CLK\n",  __func__);
 #ifdef AP_CONTROL_CLK
             gfspi_ioctl_clk_enable(gf_dev);
@@ -722,6 +765,7 @@ static struct notifier_block goodix_noti_block = {
     .notifier_call = goodix_fb_state_chg_callback,
 };
 
+
 static int gf_opticalfp_irq_handler(struct fp_underscreen_info *tp_info)
 {
     char msg = 0;
@@ -731,11 +775,18 @@ static int gf_opticalfp_irq_handler(struct fp_underscreen_info *tp_info)
     }
     wake_lock_timeout(&fp_wakelock, msecs_to_jiffies(WAKELOCK_HOLD_TIME));
     if (1 == tp_info->touch_state) {
+        WRITE_ONCE(halium_udfps_down, 1);
+        WRITE_ONCE(halium_udfps_hal_wait, 1);
+        schedule_delayed_work(&halium_udfps_idle_work, msecs_to_jiffies(HALIUM_HAL_WAIT_MS));
         msg = GF_NET_EVENT_TP_TOUCHDOWN;
         sendnlmsg(&msg);
         lasttouchmode = tp_info->touch_state;
         send_fingerprint_message(E_FP_TP, tp_info->touch_state, tp_info, sizeof(struct fp_underscreen_info));
     } else {
+        WRITE_ONCE(halium_udfps_down, 0);
+        WRITE_ONCE(halium_udfps_hal_wait, 0);
+        cancel_delayed_work(&halium_udfps_idle_work);
+        schedule_work(&halium_udfps_work);
         msg = GF_NET_EVENT_TP_TOUCHUP;
         sendnlmsg(&msg);
         send_fingerprint_message(E_FP_TP, tp_info->touch_state, tp_info, sizeof(struct fp_underscreen_info));

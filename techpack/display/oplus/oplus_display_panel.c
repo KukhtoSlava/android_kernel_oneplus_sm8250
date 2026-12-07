@@ -297,8 +297,13 @@ err_backlightbuf:
 
 static int panel_open(struct inode *inode, struct file *filp)
 {
-	if (panel_ref > 2) {
-		pr_err("%s panel has already open\n", __func__);
+	/*
+	 * Halium: the fingerprint HAL wrapper, sensors, livedisplay and others
+	 * keep this open at once; the stock limit of 3 made a late opener (the
+	 * fingerprint wrapper: no HBM for UDFPS) fail silently.
+	 */
+	if (panel_ref > 7) {
+		pr_err("%s panel has already open (%s)\n", __func__, current->comm);
 		return -1;
 	}
 
@@ -423,6 +428,13 @@ static const struct file_operations panel_ops =
 	.mmap               = panel_mmap,
 };
 
+static char *oplus_panel_devnode(struct device *dev, umode_t *mode)
+{
+	if (mode)
+		*mode = 0666;
+	return NULL;
+}
+
 static int __init oplus_display_panel_init(void)
 {
 	int rc = 0;
@@ -440,6 +452,12 @@ static int __init oplus_display_panel_init(void)
 		pr_err("%s class create error\n", __func__);
 		goto err_class_create;
 	}
+	/*
+	 * Halium: on Android init chowns the node to system before the HALs
+	 * start; here udev and the Android container start together, and the
+	 * fingerprint HAL wrapper (user system) opens it only once at startup.
+	 */
+	panel_class->devnode = oplus_panel_devnode;
 
 	cdev_init(&panel_cdev, &panel_ops);
 	rc = cdev_add(&panel_cdev, dev_num, 1);
